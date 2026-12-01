@@ -339,6 +339,20 @@ or `..` segments (including `..;` and `..\` forms), or whose request target is
 not origin-form or absolute-form are rejected with `400 Bad Request` before any
 transform runs.
 
+**Path matching.** `rules[].paths` entries match against the request path:
+
+- A pattern ending in `/*` matches the path and everything under it
+  (`/v1/*` matches `/v1` and `/v1/models`).
+- Any other pattern uses glob matching (`*` and `?`), where `*` never crosses
+  a `/` boundary (`/api/*/resource` matches `/api/org/resource` but not
+  `/api/org/sub/resource`).
+- A `**` segment matches zero or more whole path segments and *does* cross `/`
+  boundaries. For example `/**/*.git*` matches `/.git`, `/repo.git`, and
+  `/a/b/.git`; `/api/**/hooks` matches `/api/hooks` and `/api/team/hooks`.
+  Combine `**` with single-segment globs: `/**/*.git/**` matches every path
+  under any `.git` or `*.git` directory at any depth (useful for scoping a
+  git-over-HTTPS credential to exactly the git endpoints).
+
 **Warn mode:** Set `warn: true` to observe what the allowlist would block without
 actually enforcing it. Requests that would be rejected are allowed through but
 annotated with `"action": "warn"` in the transform trace. This is useful for
