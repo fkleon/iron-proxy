@@ -2,6 +2,7 @@ package mcp
 
 import (
 	"bytes"
+	"compress/gzip"
 	"encoding/json"
 	"io"
 	"net/http"
@@ -221,7 +222,7 @@ func TestWrapResponseBodyJSON(t *testing.T) {
 	tr.recordToolsListID(json.RawMessage(`1`))
 
 	body := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_repositories"},{"name":"hidden"},{"name":"create_issue"}]}}`
-	wrapped, err := p.WrapResponseBody(s, "application/json", io.NopCloser(strings.NewReader(body)), tr)
+	wrapped, err := p.WrapResponseBody(s, "application/json", "", io.NopCloser(strings.NewReader(body)), 0, tr)
 	require.NoError(t, err)
 
 	out, err := io.ReadAll(wrapped)
@@ -245,7 +246,7 @@ func TestWrapResponseBodySSEFiltersToolsList(t *testing.T) {
 	stream := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\n\n" +
 		": keepalive\n\n" +
 		"data: not-json\n\n"
-	wrapped, err := p.WrapResponseBody(s, "text/event-stream", io.NopCloser(strings.NewReader(stream)), tr)
+	wrapped, err := p.WrapResponseBody(s, "text/event-stream", "", io.NopCloser(strings.NewReader(stream)), 0, tr)
 	require.NoError(t, err)
 
 	out, err := io.ReadAll(wrapped)
@@ -269,7 +270,7 @@ func TestWrapResponseBodyJSONLeavesUnrelatedToolsArrayAlone(t *testing.T) {
 
 	body := `{"jsonrpc":"2.0","id":7,"result":{"tools":[{"name":"hidden"},{"name":"another_unknown"}],"summary":"ok"}}`
 	tr := &Trace{Server: s.Name} // no tools/list id recorded
-	wrapped, err := p.WrapResponseBody(s, "application/json", io.NopCloser(strings.NewReader(body)), tr)
+	wrapped, err := p.WrapResponseBody(s, "application/json", "", io.NopCloser(strings.NewReader(body)), 0, tr)
 	require.NoError(t, err)
 
 	out, err := io.ReadAll(wrapped)
@@ -285,7 +286,7 @@ func TestWrapResponseBodySSELeavesUnrelatedToolsArrayAlone(t *testing.T) {
 
 	stream := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"tools\":[{\"name\":\"hidden\"},{\"name\":\"another_unknown\"}]}}\n\n"
 	tr := &Trace{Server: s.Name}
-	wrapped, err := p.WrapResponseBody(s, "text/event-stream", io.NopCloser(strings.NewReader(stream)), tr)
+	wrapped, err := p.WrapResponseBody(s, "text/event-stream", "", io.NopCloser(strings.NewReader(stream)), 0, tr)
 	require.NoError(t, err)
 
 	out, err := io.ReadAll(wrapped)
@@ -337,10 +338,112 @@ func TestWrapResponseBodyOtherContentTypePassesThrough(t *testing.T) {
 	s := p.MatchServer(newJSONRequest(t, "{}"))
 
 	body := bytes.NewReader([]byte("plain text"))
-	wrapped, err := p.WrapResponseBody(s, "text/plain", io.NopCloser(body), &Trace{Server: s.Name})
+	wrapped, err := p.WrapResponseBody(s, "text/plain", "", io.NopCloser(body), 0, &Trace{Server: s.Name})
 	require.NoError(t, err)
 
 	out, err := io.ReadAll(wrapped)
 	require.NoError(t, err)
 	require.Equal(t, "plain text", string(out))
+}
+
+// gzipBytes returns b compressed with gzip, as an upstream that honours
+// Accept-Encoding: gzip would send it.
+func gzipBytes(t *testing.T, b []byte) []byte {
+	t.Helper()
+	var buf bytes.Buffer
+	zw := gzip.NewWriter(&buf)
+	_, err := zw.Write(b)
+	require.NoError(t, err)
+	require.NoError(t, zw.Close())
+	return buf.Bytes()
+}
+
+// TestWrapResponseBodyGzipJSONFiltered is the regression test for the
+// compression bypass: a gzip-compressed tools/list response used to fail
+// JSON decoding, and the error path forwarded it to the client unfiltered, so
+// the model saw every tool instead of the allowlisted subset.
+func TestWrapResponseBodyGzipJSONFiltered(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	tr := &Trace{Server: s.Name}
+	tr.recordToolsListID(json.RawMessage(`1`))
+
+	body := `{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"search_repositories"},{"name":"hidden"},{"name":"create_issue"}]}}`
+	wrapped, err := p.WrapResponseBody(s, "application/json", "gzip", io.NopCloser(bytes.NewReader(gzipBytes(t, []byte(body)))), 0, tr)
+	require.NoError(t, err)
+
+	out, err := io.ReadAll(wrapped)
+	require.NoError(t, err)
+
+	var msg rpcMessage
+	require.NoError(t, json.Unmarshal(out, &msg))
+	var result map[string]any
+	require.NoError(t, json.Unmarshal(msg.Result, &result))
+	tools := result["tools"].([]any)
+	require.Len(t, tools, 2)
+	require.Equal(t, "search_repositories", tools[0].(map[string]any)["name"])
+	require.Equal(t, "create_issue", tools[1].(map[string]any)["name"])
+}
+
+// TestWrapResponseBodyGzipSSEFiltered is the SSE counterpart: a compressed
+// event stream must be decoded before the events are parsed and filtered.
+func TestWrapResponseBodyGzipSSEFiltered(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	tr := &Trace{Server: s.Name}
+	tr.recordToolsListID(json.RawMessage(`1`))
+
+	stream := "event: message\ndata: {\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"tools\":[{\"name\":\"search_repositories\"},{\"name\":\"hidden\"}]}}\n\n"
+	wrapped, err := p.WrapResponseBody(s, "text/event-stream", "gzip", io.NopCloser(bytes.NewReader(gzipBytes(t, []byte(stream)))), 0, tr)
+	require.NoError(t, err)
+
+	out, err := io.ReadAll(wrapped)
+	require.NoError(t, err)
+	require.Contains(t, string(out), "search_repositories")
+	require.NotContains(t, string(out), "hidden")
+}
+
+// TestWrapResponseBodyUnsupportedEncodingFailsClosed covers encodings this
+// build cannot decode: the policy must return an error so the proxy fails
+// closed instead of forwarding an uninspected body.
+func TestWrapResponseBodyUnsupportedEncodingFailsClosed(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	tr := &Trace{Server: s.Name}
+	tr.recordToolsListID(json.RawMessage(`1`))
+
+	_, err := p.WrapResponseBody(s, "application/json", "br", io.NopCloser(strings.NewReader("{}")), 0, tr)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "unsupported response Content-Encoding")
+}
+
+// TestWrapResponseBodyMalformedJSONFailsClosed covers a body that decodes as
+// neither a single response nor a batch. It used to be forwarded unchanged.
+func TestWrapResponseBodyMalformedJSONFailsClosed(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	tr := &Trace{Server: s.Name}
+	tr.recordToolsListID(json.RawMessage(`1`))
+
+	_, err := p.WrapResponseBody(s, "application/json", "", io.NopCloser(strings.NewReader("not json")), 0, tr)
+	require.Error(t, err)
+}
+
+// TestWrapResponseBodyDecodedSizeLimitFailsClosed keeps a compressed body from
+// expanding past the configured response limit.
+func TestWrapResponseBodyDecodedSizeLimitFailsClosed(t *testing.T) {
+	p := newTestPolicy(t)
+	s := p.MatchServer(newJSONRequest(t, "{}"))
+
+	tr := &Trace{Server: s.Name}
+	tr.recordToolsListID(json.RawMessage(`1`))
+
+	body := strings.Repeat(" ", 4096)
+	_, err := p.WrapResponseBody(s, "application/json", "gzip", io.NopCloser(bytes.NewReader(gzipBytes(t, []byte(body)))), 1024, tr)
+	require.Error(t, err)
+	require.Contains(t, err.Error(), "exceeds")
 }

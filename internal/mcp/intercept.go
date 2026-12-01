@@ -3,12 +3,16 @@ package mcp
 import (
 	"bufio"
 	"bytes"
+	"compress/gzip"
+	"compress/zlib"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"mime"
 	"net/http"
 	"strconv"
+	"strings"
 
 	"github.com/ironsh/iron-proxy/internal/transform"
 )
@@ -176,11 +180,18 @@ func jsonRPCResponse(req *http.Request, body []byte) *http.Response {
 //     payloads, and re-emits the event. Other event shapes pass through.
 //   - anything else: return the original body unchanged.
 //
+// A compressed body (Content-Encoding) is decoded before filtering and the
+// returned body is uncompressed, so the caller must drop Content-Encoding and
+// Content-Length from the response headers. An encoding this build cannot
+// decode is an error: the policy must fail closed rather than hand the client
+// a tools/list payload it could not inspect. maxBytes bounds the decompressed
+// size when positive (0 leaves it uncapped); exceeding it is also an error.
+//
 // When body is a *transform.BufferedBody on the SSE path, the filter reads
 // through to the underlying upstream reader rather than the BufferedBody
 // itself; otherwise the BufferedBody's eager io.ReadAll on first Read would
 // block forever on a long-lived MCP listener stream.
-func (p *Policy) WrapResponseBody(server *Server, contentType string, body io.ReadCloser, trace *Trace) (io.ReadCloser, error) {
+func (p *Policy) WrapResponseBody(server *Server, contentType, contentEncoding string, body io.ReadCloser, maxBytes int64, trace *Trace) (io.ReadCloser, error) {
 	if p == nil || server == nil {
 		return body, nil
 	}
@@ -188,6 +199,13 @@ func (p *Policy) WrapResponseBody(server *Server, contentType string, body io.Re
 
 	if mediaTypeIs(contentType, mediaTypeSSE) {
 		inner := unwrapBufferedBody(body)
+		if !isIdentityEncoding(contentEncoding) {
+			decoded, err := decodeBody(contentEncoding, inner)
+			if err != nil {
+				return nil, err
+			}
+			inner = &readCloserPair{Reader: decoded, closers: []io.Closer{decoded, body}}
+		}
 		return transform.NewBufferedBody(newSSEFilter(inner, allowed, trace), 0), nil
 	}
 	if !mediaTypeIs(contentType, mediaTypeJSON) {
@@ -203,11 +221,84 @@ func (p *Policy) WrapResponseBody(server *Server, contentType string, body io.Re
 		return nil, fmt.Errorf("mcp: closing upstream response body: %w", closeErr)
 	}
 
+	if !isIdentityEncoding(contentEncoding) {
+		decoded, err := decodeBody(contentEncoding, bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		var src io.Reader = decoded
+		if maxBytes > 0 {
+			src = io.LimitReader(decoded, maxBytes+1)
+		}
+		plain, readErr := io.ReadAll(src)
+		decodeCloseErr := decoded.Close()
+		if readErr != nil {
+			return nil, fmt.Errorf("mcp: decoding response body: %w", readErr)
+		}
+		if decodeCloseErr != nil {
+			return nil, fmt.Errorf("mcp: closing response decoder: %w", decodeCloseErr)
+		}
+		if maxBytes > 0 && int64(len(plain)) > maxBytes {
+			return nil, fmt.Errorf("mcp: decoded response body exceeds %d bytes", maxBytes)
+		}
+		raw = plain
+	}
+
 	filtered, err := filterJSONResponseBody(raw, allowed, trace)
 	if err != nil {
-		return transform.NewBufferedBodyFromBytes(raw), nil
+		// Fail closed: an unparseable body may be a tools/list response we
+		// cannot filter, so it must not be forwarded as-is.
+		return nil, fmt.Errorf("mcp: filtering response body: %w", err)
 	}
 	return transform.NewBufferedBodyFromBytes(filtered), nil
+}
+
+// isIdentityEncoding reports whether ce names no compression, so the body can
+// be parsed as-is.
+func isIdentityEncoding(ce string) bool {
+	switch strings.ToLower(strings.TrimSpace(ce)) {
+	case "", "identity":
+		return true
+	}
+	return false
+}
+
+// decodeBody wraps r with a decompressor for the given Content-Encoding.
+// Encodings this build cannot decode are an error so callers fail closed; the
+// proxy asks MCP upstreams for identity responses, so this is a backstop
+// against an upstream that compresses anyway.
+func decodeBody(contentEncoding string, r io.Reader) (io.ReadCloser, error) {
+	switch strings.ToLower(strings.TrimSpace(contentEncoding)) {
+	case "gzip", "x-gzip":
+		zr, err := gzip.NewReader(r)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: opening gzip response body: %w", err)
+		}
+		return zr, nil
+	case "deflate":
+		zr, err := zlib.NewReader(r)
+		if err != nil {
+			return nil, fmt.Errorf("mcp: opening deflate response body: %w", err)
+		}
+		return zr, nil
+	default:
+		return nil, fmt.Errorf("mcp: unsupported response Content-Encoding %q", contentEncoding)
+	}
+}
+
+// readCloserPair reads from a decompressor and closes it together with the
+// upstream body it wraps.
+type readCloserPair struct {
+	io.Reader
+	closers []io.Closer
+}
+
+func (r *readCloserPair) Close() error {
+	var err error
+	for _, c := range r.closers {
+		err = errors.Join(err, c.Close())
+	}
+	return err
 }
 
 // unwrapBufferedBody returns an io.ReadCloser that reads directly from the

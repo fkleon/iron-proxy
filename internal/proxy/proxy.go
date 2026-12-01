@@ -494,6 +494,13 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 				p.writeResponse(w, rejectResp)
 				return
 			}
+
+			// Ask upstream for an identity response. The MCP response filter
+			// buffers and re-frames JSON-RPC bodies, and a compressed body it
+			// cannot parse must not be forwarded unfiltered. Go's transport
+			// negotiates gzip upstream and decodes it transparently, so the
+			// client still gets compression on the wire.
+			r.Header.Del("Accept-Encoding")
 		}
 	}
 
@@ -687,11 +694,26 @@ func (p *Proxy) handleHTTP(w http.ResponseWriter, r *http.Request, tunnelInfo *t
 	// so the proxy's streamSSE/writeResponse paths can consume it directly.
 	if mcpServer != nil && mcpPolicy != nil {
 		ct := finalResp.Header.Get("Content-Type")
-		wrapped, err := mcpPolicy.WrapResponseBody(mcpServer, ct, finalResp.Body, mcpTrace)
+		ce := finalResp.Header.Get("Content-Encoding")
+		wrapped, err := mcpPolicy.WrapResponseBody(mcpServer, ct, ce, finalResp.Body, bodyLimits.MaxResponseBodyBytes, mcpTrace)
 		if err != nil {
+			// Fail closed: a response the policy could not inspect may carry a
+			// tools/list payload with tools outside the allowlist.
 			p.logger.Warn("mcp response wrap error", slog.String("error", err.Error()))
-		} else if wrapped != nil {
+			result.Action = transform.ActionReject
+			result.StatusCode = http.StatusBadGateway
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
+		if wrapped != nil {
 			finalResp.Body = wrapped
+			// The filter returns an identity body, so the upstream encoding
+			// no longer describes it.
+			if ce != "" && !strings.EqualFold(ce, "identity") {
+				finalResp.Header.Del("Content-Encoding")
+				finalResp.Header.Del("Content-Length")
+				finalResp.ContentLength = -1
+			}
 		}
 	}
 
